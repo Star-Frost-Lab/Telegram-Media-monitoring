@@ -16,6 +16,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -657,6 +658,8 @@ class Watcher:
         self.worker = None
         self.sweeper = None
         self.reboot = None       # ensure_conn 的在途重连任务：两路同时触发只跑一次
+        self.disconnect_reported = False
+        self.reconnect_log_at = 0.0
         self.running = True
         self.hooked = False
         self.last_sweep = {}
@@ -823,6 +826,10 @@ class Watcher:
             return
         if self.reboot is None or self.reboot.done():
             # 看门狗只试 2 次：代理真死时连不上，别把唯一的 loop 冻太久
+            if not self.disconnect_reported:
+                logging.getLogger("watcher").warning(
+                    "Telegram transport disconnected; starting reconnect")
+                self.disconnect_reported = True
             self.reboot = asyncio.create_task(self.boot(attempts=2))
         await self.reboot
 
@@ -854,9 +861,12 @@ class Watcher:
         if self.reg.setting("pw_salt", "") and not self.sealer.by_passcode:
             self.locked = True
             self.state = "locked"
+            self.disconnect_reported = False
+            logging.getLogger("watcher").info("state -> locked")
             return
         if not self.cfg.ready:
             self.state = "setup"
+            logging.getLogger("watcher").info("state -> setup; Telegram credentials not configured")
             return
         self.cfg.migrate_plaintext(self.sealer)   # 老版本留下的明文 api_hash 就地加密
         try:
@@ -864,28 +874,48 @@ class Watcher:
         except OSError as exc:                    # 换过 Windows 账户：DPAPI 解不开
             self.state = "error"
             self.error = f"{exc}。登录凭证得重新登录一次（设置里可以重置）。"
+            logging.getLogger("watcher").error("session credentials unavailable (%s)", type(exc).__name__)
             return
         if not self.has_session():
             self.state = "login"
+            logging.getLogger("watcher").info("state -> login; no saved session")
+            self.disconnect_reported = False
             return
         self.state = "connecting"
+        logging.getLogger("watcher").info("state -> connecting; session present")
         try:
-            await tg.connect(client, attempts=attempts)
-            if not await client.is_user_authorized():
+            await tg.connect(client, attempts=attempts, log_retries=not self.disconnect_reported)
+            if await client.get_me() is None:
                 self.state = "login"
+                self.error = "session 已失效，需要重新登录"
+                logging.getLogger("watcher").warning("session is not authorized; state -> login")
+                self.disconnect_reported = False
                 return
-            # is_user_authorized() 只看本地：auth_key 被服务器注销后它照样返回 True，
-            # 于是后面每一步都莫名其妙地失败。所以再真问一次服务器。
-            await client.get_me()
             self.state = "ok"
+            if self.disconnect_reported:
+                logging.getLogger("watcher").info("Telegram connection recovered")
+                self.disconnect_reported = False
+                self.reconnect_log_at = 0.0
+            logging.getLogger("watcher").info("state connecting -> ok")
             await self.start()
         except Exception as exc:
             if type(exc).__name__ in DEAD_SESSION:
                 self.state = "login"
-                self.error = "session 已失效，需要重新登录"
+                self.error = f"{type(exc).__name__}: session 已失效，需要重新登录"
+                logging.getLogger("watcher").error("session rejected: %s", type(exc).__name__)
+                self.disconnect_reported = False
                 return
             self.state = "offline"
             self.error = hint(exc)
+            now = time.monotonic()
+            if not self.disconnect_reported:
+                logging.getLogger("watcher").exception("connection failed; state -> offline")
+                self.reconnect_log_at = now
+                self.disconnect_reported = True
+            elif now - self.reconnect_log_at >= 300:
+                logging.getLogger("watcher").warning(
+                    "reconnect still failing (%s)", type(exc).__name__)
+                self.reconnect_log_at = now
 
     # --- 凭证加密 / 口令 ---
 
@@ -935,6 +965,7 @@ class Watcher:
         self._set_sealer(sealer)
         self.cfg.migrate_plaintext(self.sealer)   # 还没加密的明文 api_hash 跟着一起封
         self.locked = False
+        logging.getLogger("watcher").info("passcode accepted; unlocking service")
         await self._drop_client()
         await self.boot()
         return {"ok": True, "status": await self.status()}
@@ -974,11 +1005,15 @@ class Watcher:
         self.locked = False
         self.pw_fails, self.pw_until = 0, 0.0
         self.error = None
+        logging.getLogger("watcher").info("session reset; login required")
         await self.boot()
         return await self.status()
 
     async def retry(self):
         self.error = None
+        self.disconnect_reported = False
+        self.reconnect_log_at = 0.0
+        logging.getLogger("watcher").info("manual connection retry requested")
         await self.boot()
         return await self.status()
 
@@ -1022,14 +1057,20 @@ class Watcher:
             self.state = "setup"
             return {"state": "setup", "error": why}
         client = self.ensure_client()
-        await tg.connect(client)
-        if self.qr is not None and time.time() < self.qr.expires.timestamp():
+        logging.getLogger("watcher").info("QR login requested")
+        try:
+            await tg.connect(client, log_retries=not self.disconnect_reported)
+            if self.qr is not None and time.time() < self.qr.expires.timestamp():
+                return self._qr_payload()
+            self.qr = await client.qr_login()
+            self.state = "waiting"
+            self.error = None
+            self.qr_task = asyncio.create_task(self._qr_wait())
+            logging.getLogger("watcher").info("QR generated; waiting for scan")
             return self._qr_payload()
-        self.qr = await client.qr_login()
-        self.state = "waiting"
-        self.error = None
-        self.qr_task = asyncio.create_task(self._qr_wait())
-        return self._qr_payload()
+        except Exception as exc:
+            logging.getLogger("watcher").exception("QR login setup failed (%s)", type(exc).__name__)
+            raise
 
     def _qr_payload(self):
         img = qrcode.make(self.qr.url)
@@ -1044,14 +1085,20 @@ class Watcher:
             await self.qr.wait()
             self.client.session.save()   # auth_key 只写在内存库里，落盘得自己叫一次
             self.state = "ok"
+            self.disconnect_reported = False
+            self.reconnect_log_at = 0.0
+            logging.getLogger("watcher").info("QR login completed; state -> ok")
             await self.start()
         except SessionPasswordNeededError:
             self.state = "need_password"
+            logging.getLogger("watcher").info("QR accepted; two-step verification required")
         except asyncio.TimeoutError:
             self.state = "expired"
+            logging.getLogger("watcher").info("QR login expired")
         except Exception as exc:
             self.state = "error"
             self.error = f"{type(exc).__name__}: {exc}"
+            logging.getLogger("watcher").error("QR login failed (%s)", type(exc).__name__)
 
     async def login_password(self, password):
         why = self.login_ready()
@@ -1061,11 +1108,16 @@ class Watcher:
             await self.client.sign_in(password=password)
             self.client.session.save()   # 同上：登录成功后立刻把密文落盘
             self.state = "ok"
+            self.disconnect_reported = False
+            self.reconnect_log_at = 0.0
+            logging.getLogger("watcher").info("two-step verification completed; state -> ok")
             await self.start()
             return {"ok": True}
         except PasswordHashInvalidError:
+            logging.getLogger("watcher").warning("two-step verification rejected (invalid password)")
             return {"ok": False, "error": "密码不对。是「设置 → 隐私和安全 → 两步验证」那个密码。"}
         except Exception as exc:
+            logging.getLogger("watcher").error("two-step verification failed (%s)", type(exc).__name__)
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     # --- 监听 ---
@@ -1273,13 +1325,15 @@ class Watcher:
 
     async def _download_loop(self):
         while self.running:
-            try:
-                did = await self._drain()
-            except Exception as exc:
-                # 走到这里说明是程序 bug（每条自己已经兜过异常了），不是网络问题
-                print(f"下载线程出错（程序 bug，请把这一行发给开发者）："
-                      f"{type(exc).__name__}: {exc}", flush=True)
+            if self.state != "ok" or self.client is None or not self.client.is_connected():
                 did = 0
+            else:
+                try:
+                    did = await self._drain()
+                except Exception as exc:
+                    # 走到这里说明是程序 bug（每条自己已经兜过异常了），不是网络问题
+                    logging.getLogger("watcher").exception("download worker failed")
+                    did = 0
             nap = 2 if did else 8
             t0 = time.monotonic()
             await asyncio.sleep(nap)
@@ -1414,11 +1468,22 @@ class Watcher:
         while self.running:
             await asyncio.sleep(SWEEP_SECONDS)
             await self.ensure_conn()             # 看门狗：断开自己拉回来（重试 2 次，别把 loop 冻太久）
+            if self.state != "ok":
+                self.export_all()
+                continue
+            if self.client is None or not self.client.is_connected():
+                if not self.disconnect_reported:
+                    logging.getLogger("watcher").warning(
+                        "sweep skipped: Telegram remains disconnected; enabled_chats=%s",
+                        len(self.reg.enabled()))
+                    self.disconnect_reported = True
+                self.export_all()
+                continue
             for w in self.reg.enabled():
                 try:
                     await self.sweep(w["chat_id"])
                 except Exception as exc:
-                    print(f"兜底扫描出错：{type(exc).__name__}: {exc}", flush=True)
+                    logging.getLogger("watcher").exception("sweep failed for chat %s", w["chat_id"])
             self.export_all()
 
     def export_static(self, chat_id):

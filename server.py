@@ -18,13 +18,17 @@ import hashlib
 import hmac
 import io
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import mimetypes
 import os
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,7 +46,7 @@ import watcher as watcher_mod
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 LOG_NAME = "_run.log"
-HB_LOG_NAME = "_hb.log"     # 临时侦查日志：端口心跳，定位完连线程带文件一起删
+LOG = logging.getLogger("server")
 PID_NAME = "_server.pid"
 STATIC = {"index.html": "text/html; charset=utf-8",
           "app.js": "application/javascript; charset=utf-8",
@@ -70,65 +74,110 @@ def _host_ips():
 
 _HOST_IPS = _host_ips()
 
-# ---------- 临时侦查仪器：心跳线程 ----------
-# 「电脑长时间无操作后手机连不上」到底是系统把服务挂起了，还是网络层断了 ——
-# 每 60 秒自检一次自己的端口和当前 LAN IP，带时间戳写进 _hb.log。
-# 手机报错的时刻回头对时间轴：心跳断档 = 整个进程（多半含全系统）被停了；
-# 心跳连续且 ip 没变、listen=ok = 应用和电脑都活着，责任在网络层（网卡/路由器/防火墙）。
-# 定位完这一段 + _hb.log 文件一起删。
-_LAST_HB = 0.0             # 上一行心跳的时刻，下一次写时用来看断档
+
+class _LogStream:
+    """将 print 输出按行转入标准日志。"""
+    def __init__(self, level):
+        self.level = level
+        self.local = threading.local()
+
+    def write(self, text):
+        lines = (getattr(self.local, "pending", "") + text).split("\n")
+        self.local.pending = lines.pop()
+        for line in lines:
+            if line.strip():
+                level = (logging.DEBUG if re.fullmatch(
+                    r"\s*\[\d+\] [\d.]+ MB / [\d.]+s = [\d.]+ MB/s", line) else self.level)
+                logging.getLogger("app.print").log(level, line.rstrip())
+        return len(text)
+
+    def flush(self):
+        self.write("\n")
+
+    def isatty(self):
+        return False
 
 
-def _hb_write(msg):
-    """追加一行到 _hb.log（超过 5MB 就重头再写，不无限膨胀）。"""
-    global _LAST_HB
-    gap = int(time.time() - _LAST_HB)
-    note = ""
-    if _LAST_HB and gap > 90:
-        note = f"　[注意：距上一行断档 {gap} 秒 —— 这段时间整个进程（多半含全系统）都停了]"
-    try:
-        path = os.path.join(HERE, HB_LOG_NAME)
-        if os.path.exists(path) and os.path.getsize(path) > 5_000_000:
-            open(path, "w", encoding="utf-8").close()
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(time.strftime("[%Y-%m-%d %H:%M:%S] ") + msg + note + "\n")
-    except OSError:
-        pass
-    _LAST_HB = time.time()
+class _LogFormatter(logging.Formatter):
+    def formatException(self, exc_info):
+        kind, _, tb = exc_info
+        frames = (f'  {frame.filename}:{frame.lineno} in {frame.name}'
+                  for frame in traceback.extract_tb(tb))
+        return "\n".join(("Traceback (most recent call last):", *frames, kind.__name__))
 
 
-def _hb_ip():
-    """UDP connect 骗出来的本机出口 IP（不真正发包）。网卡断开/断网时拿不到，返回''。"""
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 9))          # UDP connect 只选路由，不发包
-        ip = s.getsockname()[0]
-        s.close()
-        return "" if ip.startswith("127.") else ip
-    except OSError:
-        return ""
+class _RunLog(RotatingFileHandler):
+    def handleError(self, record):
+        # logging 默认会把 record 的原始参数转储到 stderr（此处也接了 logging）。
+        if sys.__stderr__ is not None:
+            print("Failed to write _run.log", file=sys.__stderr__)
 
 
-def hb_loop(port):
-    global _LAST_HB
-    _LAST_HB = time.time()                 # 起跑线，免得第一行就误报「断档」
-    prev_ip = None
-    while True:
-        try:
-            s = socket.socket()
-            s.settimeout(2)
-            ok = s.connect_ex(("127.0.0.1", port)) == 0
-            s.close()
-            ip = _hb_ip()
-            _hb_write(f"listen={'ok' if ok else 'FAIL'} ip={ip or '-'}")
-            if not ok:
-                _hb_write("端口自检失败：服务进程/线程大概率整个被挂起了")
-            if prev_ip is not None and ip != prev_ip:
-                _hb_write(f"IP 变了：{prev_ip or '-'} -> {ip or '-'}（DHCP/路由器侧）")
-            prev_ip = ip
-        except Exception as exc:
-            _hb_write(f"hb 出错 {type(exc).__name__}: {exc}")
-        time.sleep(60)
+def install_log():
+    handler = _RunLog(os.path.join(HERE, LOG_NAME), maxBytes=2_000_000, backupCount=3,
+                      encoding="utf-8", errors="backslashreplace")
+    formatter = _LogFormatter(
+        "%(asctime)s.%(msecs)03d %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S")
+    handlers = [handler]
+    if sys.__stdout__ is not None:
+        handlers.append(logging.StreamHandler(sys.__stdout__))
+    telegram_filter = _TelegramLog()
+    for output in handlers:
+        output.setFormatter(formatter)
+        output.addFilter(telegram_filter)
+    logging.basicConfig(level=logging.INFO, handlers=handlers, force=True)
+    logging.getLogger("telethon").setLevel(logging.INFO)
+    sys.stdout = _LogStream(logging.INFO)
+    sys.stderr = _LogStream(logging.ERROR)
+    sys.excepthook = lambda kind, exc, tb: LOG.error("unhandled exception", exc_info=(kind, exc, tb))
+
+
+class _TelegramLog(logging.Filter):
+    """Telethon 可把 RPC 对象（包括登录参数）放进日志，只转发安全的事件与异常类别。"""
+    EVENTS = {
+        "Server closed the connection: %s": "Telegram transport closed",
+        "Closing current connection to begin reconnect...": "Telegram automatic reconnect started",
+        "Connection to %s complete!": "Telegram transport connected",
+        "Automatic reconnection failed %d time(s)": "Telegram automatic reconnect exhausted",
+    }
+    RETRIES = {"Connection error %d during auth_key gen: %s: %s",
+               "Attempt %d at connecting failed: %s: %s",
+               "Attempt %d at new auth_key failed: %s"}
+
+    def __init__(self):
+        super().__init__()
+        self.closed_at = float("-inf")
+        self.closed_count = 0
+
+    def filter(self, record):
+        if record.name != "telethon" and not record.name.startswith("telethon."):
+            return True
+        if getattr(record, "telegram_suppressed", False):
+            return False
+        if getattr(record, "telegram_safe", False):
+            return True
+        template = record.msg if isinstance(record.msg, str) else ""
+        msg = self.EVENTS.get(template)
+        if template in self.RETRIES or (msg is None and record.levelno < logging.WARNING):
+            record.telegram_suppressed = True
+            return False
+        if template == "Server closed the connection: %s":
+            self.closed_count += 1
+            now = time.monotonic()
+            if now - self.closed_at < 300:
+                record.telegram_suppressed = True
+                return False
+            self.closed_at = now
+            msg += f"; events={self.closed_count}"
+            self.closed_count = 0
+        kinds = [a.__name__ if isinstance(a, type) else type(a).__name__
+                 for a in record.args if isinstance(a, BaseException)
+                 or (isinstance(a, type) and issubclass(a, BaseException))]
+        record.msg = (msg or record.funcName or "event") + (f" ({', '.join(dict.fromkeys(kinds))})" if kinds else "")
+        record.args = ()
+        record.telegram_safe = True
+        return True
 
 # 电源请求（Windows 的「System Required」）。这台机器只支持 Modern Standby
 # （S0 低电量待机）：系统一进待机，Windows 的 DAM 会把桌面程序整个挂起，服务答不上
@@ -250,45 +299,10 @@ def parse_range(header, size):
     return start, min(end, size - 1)
 
 
-class _Tee:
-    """输出同时进控制台和日志文件。
-
-    两个理由：
-    1. run.bat 双击时窗口可能一闪就没了，至少还有 _run.log 可查；
-    2. pythonw（无窗口模式）下 sys.stdout 是 None，不接管的话 print 会直接炸。
-    """
-
-    def __init__(self, path):
-        self.fh = open(path, "a", encoding="utf-8", errors="replace")
-
-    def write(self, s):
-        try:
-            sys.__stdout__.write(s)
-        except Exception:
-            pass
-        self.fh.write(s)
-        self.fh.flush()
-
-    def flush(self):
-        try:
-            sys.__stdout__.flush()
-        except Exception:
-            pass
-        self.fh.flush()
-
-
-def install_log():
-    """日志常开（而不是选项）：无窗口模式下它是唯一能看到输出的地方。"""
-    path = os.path.join(HERE, LOG_NAME)
-    try:
-        if os.path.isfile(path) and os.path.getsize(path) > 5 * 1024 * 1024:
-            os.remove(path)
-    except OSError:
-        pass
-    try:
-        sys.stdout = sys.stderr = _Tee(path)
-    except OSError:
-        pass
+class HTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], CONN_GONE):
+            LOG.exception("HTTP handler failed")
 
 
 class App:
@@ -337,24 +351,24 @@ class App:
         """
         host = self.args.host or "0.0.0.0"
         try:
-            httpd = ThreadingHTTPServer((host, self.args.port), Handler)
+            httpd = HTTPServer((host, self.args.port), Handler)
         except OSError as exc:
-            print(f"监听 {host}:{self.args.port} 起不来：{exc}", flush=True)
+            LOG.error("listen %s:%s failed: %s", host, self.args.port, exc)
             if host == "127.0.0.1":
                 return None
-            httpd, host = ThreadingHTTPServer(("127.0.0.1", self.args.port), Handler), "127.0.0.1"
-            print("退回只绑本机，手机连不上。", flush=True)
+            host = "127.0.0.1"
+            try:
+                httpd = HTTPServer((host, self.args.port), Handler)
+            except OSError as exc:
+                LOG.error("fallback listen %s:%s failed: %s", host, self.args.port, exc)
+                return None
+            LOG.warning("fell back to localhost binding")
         httpd.daemon_threads = True
         Handler.app = self
-        self.httpd, self.host = httpd, host
+        self.httpd = httpd
+        self.host, self.args.port = httpd.server_address[:2]
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        if host == "0.0.0.0":
-            print(f"手机/局域网地址：http://{_lan_ip()}:{self.args.port}/"
-                  + ("（设过访问密码就要输）" if self.watcher.reg.setting("lan_hash", "")
-                     else "（还没设密码，同一网络谁都能打开）"), flush=True)
-        else:
-            print(f"只绑本机：http://127.0.0.1:{self.args.port}/", flush=True)
-        return host
+        return self.host
 
     def call(self, coro, timeout=180):
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
@@ -380,9 +394,45 @@ class App:
 class Handler(BaseHTTPRequestHandler):
     server_version = "tgjt-archive"
     app = None
+    LOG_ROUTES = set(LOCKED_OK) | {"/", *("/" + p for p in STATIC)} | {
+        "/api/" + p for p in ("login", "export.csv", "chats", "items", "authors", "topics", "top", "stats",
+                              "login/qr", "login/password", "config", "retry", "retryone",
+                              "backfill", "watch", "settings", "delete", "star", "zip", "reveal", "open")}
 
     def log_message(self, fmt, *a):
-        pass                                    # 别把每条请求都刷到控制台
+        pass  # 默认格式可能携带原始请求行、query 或错误详情。
+
+    def log_request(self, code="-", size="-"):
+        self._response_code = code
+
+    def handle_one_request(self):
+        start = time.monotonic()
+        self._response_code = None
+        self.path = ""
+        try:
+            super().handle_one_request()
+        finally:
+            if self._response_code is not None:
+                self._log_response((time.monotonic() - start) * 1000)
+
+    def _log_path(self, path):
+        path = re.split(r"[?#]", path, maxsplit=1)[0]
+        if path.startswith("/media/"):
+            return "/media/:file"
+        if path.startswith("/api/avatar/"):
+            return "/api/avatar/:chat"
+        return path if path in self.LOG_ROUTES else "<unknown>"
+
+    def _log_response(self, elapsed):
+        command = getattr(self, "command", "-")
+        method = command if command in ("GET", "POST", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS") else "-"
+        path = self._log_path(self.path)
+        try:
+            code = int(self._response_code)
+        except (ValueError, TypeError):
+            return
+        level = (logging.WARNING if code >= 400 else logging.INFO if method == "POST" else logging.DEBUG)
+        logging.getLogger("http").log(level, "%s %s %s %.1fms", method, path, code, elapsed)
 
     # --- 输出 ---
 
@@ -506,6 +556,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(self.app.call_fn(self._stats, q))
             self._json({"error": "no route"}, 404)
         except Exception as exc:
+            logging.getLogger("http").exception("GET failed path=%s error=%s",
+                                                  self._log_path(u.path), type(exc).__name__)
             self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
 
     def do_POST(self):
@@ -563,6 +615,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(self.app.call_fn(self._reveal, u.path, body))
             self._json({"error": "no route"}, 404)
         except Exception as exc:
+            logging.getLogger("http").exception("POST failed path=%s error=%s",
+                                                  self._log_path(u.path), type(exc).__name__)
             self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
 
     # --- 具体处理（跑在 loop 线程上）---
@@ -899,26 +953,22 @@ def main():
     except OSError:
         pid_path = None
 
-    app = App(args).start()
+    try:
+        app = App(args).start()
+    except Exception as exc:
+        LOG.error("service initialization failed (%s)", type(exc).__name__, exc_info=True)
+        if pid_path:
+            try:
+                os.remove(pid_path)
+            except OSError:
+                pass
+        return 1
     Handler.app = app
-    print(f"归档服务已启动，库目录 {args.root}", flush=True)
-    print(f"进程号 {os.getpid()}", flush=True)
-    print(f"日志（无窗口模式下唯一能看到输出的地方）：{os.path.join(HERE, LOG_NAME)}", flush=True)
-    print("api_id 在网页上填一次就存在本机，以后不用再填（api_hash 只在重新登录时才要）。", flush=True)
-    print("登录凭证是加密存的（Windows DPAPI），明文只在内存里。", flush=True)
-    if reg.setting("pw_salt", ""):
-        print("设了口令：服务现在是锁着的，去电脑上打开网页输口令才会连 Telegram。", flush=True)
-    print("关掉这个进程就停止监听。游标存在库里，下次启动会自动补上漏掉的那段。", flush=True)
     # 得在主线程上设：这个状态是「线程的」，而主线程会一直活到进程结束。
     global AWAKE
     AWAKE = keep_awake()
-    print("服务运行期间不让电脑进待机（屏幕该黑还是黑），手机随时能连。" if AWAKE else
-          "没能阻止电脑待机：系统一进待机，Windows 会把服务挂起，手机就连不上了。", flush=True)
-    # 临时侦查仪器：心跳线程记「服务活着 + 当前 IP」的时间轴，复现「手机连不上」后按图索骥
-    threading.Thread(target=hb_loop, args=(args.port,), daemon=True, name="hb").start()
     if app.call_fn(app.serve) is None:        # 监听在自己的线程里跑；库只能由 loop 线程碰
-        print(f"端口 {args.port} 起不来。多半是已经开了一个："
-              f"换个端口试试 server.py --port {args.port + 1}", flush=True)
+        LOG.error("port %s unavailable", args.port)
         app.stop()
         if pid_path:
             try:
@@ -926,13 +976,15 @@ def main():
             except OSError:
                 pass
         return 1
-    print(f"本机打开：http://127.0.0.1:{args.port}/", flush=True)
+    LOG.info("service started pid=%s root=%s listen=%s:%s locked=%s keepawake=%s",
+             os.getpid(), os.path.abspath(args.root), app.host, args.port,
+             bool(reg.setting("pw_salt", "")), AWAKE)
     if not args.no_browser:
         webbrowser.open(f"http://127.0.0.1:{args.port}/")
     try:
         threading.Event().wait()               # 只是等 Ctrl+C / 进程被杀
     except KeyboardInterrupt:
-        print("收工", flush=True)
+        LOG.info("service stopping")
     finally:
         app.stop()
         if pid_path:

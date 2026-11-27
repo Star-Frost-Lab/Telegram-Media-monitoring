@@ -307,7 +307,7 @@ def main():
     if os.path.exists(log):
         with open(log, encoding="utf-8", errors="replace") as fh:
             txt = fh.read()
-        mark = txt.rfind("归档服务已启动")
+        mark = txt.rfind("service started pid=")
         run = txt[mark:] if mark >= 0 else txt
         n = len(re.findall(r"下载线程出错", run))
         check(n == 0, "本次启动后日志里没有「下载线程出错」（那是程序 bug，不是网络）",

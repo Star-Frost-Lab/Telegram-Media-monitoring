@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import logging
 import re
 
 from telethon.errors import ChannelPrivateError
@@ -31,7 +32,7 @@ def proxy_dict(url):
     return d
 
 
-async def connect(client, attempts=6, delay=5):
+async def connect(client, attempts=6, delay=5, *, log_retries=True):
     """握手期的 EOF 自己兜住。
 
     Telethon 一次都不重试它：asyncio.IncompleteReadError 继承自 EOFError 而不是 OSError，
@@ -44,8 +45,10 @@ async def connect(client, attempts=6, delay=5):
         except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
             if i == attempts:
                 raise
-            print(f"连接失败（{type(exc).__name__}: {exc}），"
-                  f"{delay} 秒后第 {i + 1}/{attempts} 次", flush=True)
+            if log_retries:
+                logging.getLogger(__name__).warning(
+                    "connect attempt %s/%s failed (%s); retrying in %ss",
+                    i, attempts, type(exc).__name__, delay)
             await asyncio.sleep(delay)
 
 

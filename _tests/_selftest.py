@@ -13,6 +13,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import shutil
 import sys
@@ -125,6 +126,38 @@ async def main():
     d = os.path.join(HERE, "_selftest_tmp")
     shutil.rmtree(d, ignore_errors=True)   # 放工作目录里，别丢到系统临时文件夹
     os.makedirs(d)
+
+    # --- 0. 日志：轮转有界、Telethon 错误只记类别、HTTP 不记 query ---
+    log_path = os.path.join(d, "rotate.log")
+    log_handler = server._RunLog(log_path, maxBytes=80, backupCount=2, encoding="utf-8")
+    test_log = logging.getLogger("selftest.rotation")
+    test_log.addHandler(log_handler)
+    test_log.setLevel(logging.INFO)
+    for n in range(8):
+        test_log.info("line %s %s", n, "x" * 24)
+    log_handler.close()
+    test_log.removeHandler(log_handler)
+    assert all(os.path.getsize(os.path.join(d, f"rotate.log{suffix}")) <= 160
+               for suffix in ("", ".1", ".2")
+               if os.path.exists(os.path.join(d, f"rotate.log{suffix}")))
+
+    telegram_filter = server._TelegramLog()
+    record = logging.makeLogRecord({"name": "telethon.network.mtprotosender", "levelno": logging.WARNING,
+                                    "msg": "Server closed the connection: %s", "args": (OSError("private detail"),)})
+    assert telegram_filter.filter(record) and "OSError" in record.getMessage()
+    assert "private detail" not in record.getMessage()
+    repeated = logging.makeLogRecord({"name": "telethon.network.mtprotosender", "levelno": logging.WARNING,
+                                      "msg": "Server closed the connection: %s", "args": (OSError("again"),)})
+    assert not telegram_filter.filter(repeated), "同一断线事件应在 5 分钟内合并"
+    auth_error = logging.makeLogRecord({"name": "telethon.client.updates", "levelno": logging.WARNING,
+                                        "msg": "Error executing high-level request after reconnect: %s: %s",
+                                        "args": (RuntimeError, RuntimeError("private detail"))})
+    assert telegram_filter.filter(auth_error)
+    assert "RuntimeError" in auth_error.getMessage() and "private detail" not in auth_error.getMessage()
+    request = server.Handler.__new__(server.Handler)
+    assert request._log_path("/api/login/qr?token=private") == "/api/login/qr"
+    assert request._log_path("/media/private-filename?token=private") == "/media/:file"
+    print("logging  ok: 日志轮转有界，Telegram 异常脱敏，HTTP query/媒体文件名不入日志")
 
     # --- 1. 收什么不收什么 ---
     assert watcher.classify(msg(1, photo=photo(1)))[0]["kind"] == "photo"

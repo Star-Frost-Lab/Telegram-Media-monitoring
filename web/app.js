@@ -55,7 +55,8 @@ async function api(path, opts) {
     throw new Error('需要访问密码');
   }
   const j = await r.json();
-  if (j.error) throw new Error(j.error);
+  // /api/status 的 error 是登录/连接状态说明，不是 HTTP 请求失败；交给状态机渲染。
+  if (j.error && path !== '/api/status') throw new Error(j.error);
   return j;
 }
 const post = (p, body) => api(p, {method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -124,6 +125,7 @@ const GATE = {
   connecting: ['connecting', '正在连接…', '正在用本地 session 连 Telegram。'],
   setup: ['setup', '先填 api_id', '在 my.telegram.org 申请的那串数字，填一次就存在本机。'],
   login: ['login', '扫码登录', '用手机 Telegram → 设置 → 设备 → 扫描二维码。'],
+  waiting: ['login', '等待扫码登录', '用手机 Telegram → 设置 → 设备 → 扫描页面上的二维码。'],
   expired: ['login', '二维码过期了', '点下面的按钮重新生成。'],
   need_password: ['password', '需要两步验证密码', ''],
   locked: ['locked', '已锁定', '凭证是加密存的，输一次口令才会连 Telegram。'],
